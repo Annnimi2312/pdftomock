@@ -1,0 +1,308 @@
+import React, { useEffect, useRef, useState } from "react";
+
+// Single-file React component (default export)
+// Usage: paste into a React app (Vite / Create React App). Tailwind classes are used for styling.
+// Dependencies (add to index.html or install):
+// <script src="https://unpkg.com/pdfjs-dist/build/pdf.min.js"></script>
+// or install pdfjs-dist and import accordingly.
+// This component loads a PDF, renders pages to canvases, attempts a simple text-based
+// question splitter and creates a mock-test UI with a 120-minute timer.
+
+export default function ClatPdfMockTester() {
+  const [pdf, setPdf] = useState(null);
+  const [numPages, setNumPages] = useState(0);
+  const [pageImages, setPageImages] = useState([]); // {pageNumber, dataUrl}
+  const [questions, setQuestions] = useState([]); // {id, text, page, excerpt}
+  const [answers, setAnswers] = useState({}); // {questionId: 'A'|'B'|'C'|'D'|text}
+  const [currentIndex, setCurrentIndex] = useState(0);
+  const [timeLeft, setTimeLeft] = useState(120 * 60); // 120 minutes in seconds
+  const [running, setRunning] = useState(false);
+  const timerRef = useRef(null);
+  const fileInputRef = useRef(null);
+
+  // Helper: format time
+  const fmt = (s) => {
+    const mm = Math.floor(s / 60).toString().padStart(2, "0");
+    const ss = (s % 60).toString().padStart(2, "0");
+    return `${mm}:${ss}`;
+  };
+
+  // Start/pause timer
+  useEffect(() => {
+    if (running) {
+      timerRef.current = setInterval(() => {
+        setTimeLeft((t) => {
+          if (t <= 1) {
+            clearInterval(timerRef.current);
+            setRunning(false);
+            return 0;
+          }
+          return t - 1;
+        });
+      }, 1000);
+    } else {
+      clearInterval(timerRef.current);
+    }
+    return () => clearInterval(timerRef.current);
+  }, [running]);
+
+  // Load PDF file
+  const handleFile = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const arrayBuffer = await file.arrayBuffer();
+
+    // use global pdfjsLib from the script tag if available
+    const pdfjsLib = window.pdfjsLib || (await import("pdfjs-dist/build/pdf"));
+    if (pdfjsLib?.GlobalWorkerOptions) {
+      // try to set workerSrc to CDN if not already set
+      try {
+        pdfjsLib.GlobalWorkerOptions.workerSrc =
+          pdfjsLib.GlobalWorkerOptions.workerSrc ||
+          "https://unpkg.com/pdfjs-dist@2.16.105/build/pdf.worker.min.js";
+      } catch (err) {
+        // ignore
+      }
+    }
+
+    const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
+
+    loadingTask.promise.then(async (loadedPdf) => {
+      setPdf(loadedPdf);
+      setNumPages(loadedPdf.numPages);
+      setPageImages([]);
+      setQuestions([]);
+      setAnswers({});
+      setCurrentIndex(0);
+
+      // For each page: render to canvas (image fallback) and extract text
+      const imgs = [];
+      const qlist = [];
+      for (let i = 1; i <= loadedPdf.numPages; i++) {
+        const page = await loadedPdf.getPage(i);
+        const viewport = page.getViewport({ scale: 1.5 });
+        const canvas = document.createElement("canvas");
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
+        const ctx = canvas.getContext("2d");
+
+        await page.render({ canvasContext: ctx, viewport }).promise;
+        const dataUrl = canvas.toDataURL("image/png");
+        imgs.push({ pageNumber: i, dataUrl });
+
+        // Extract text to attempt to split questions
+        try {
+          const textContent = await page.getTextContent();
+          const txt = textContent.items.map((it) => it.str).join(" ");
+          // naive splitter: look for patterns like 1., 2., Q1, Q.1, Q1)
+          const candidateQs = splitIntoQuestionsFromText(txt);
+
+          if (candidateQs.length > 0) {
+            candidateQs.forEach((q, idx) => {
+              const qid = `${i}-${idx + 1}`; // page-idx as id
+              qlist.push({ id: qid, text: q.trim(), page: i, excerpt: q.slice(0, 200) });
+            });
+          } else {
+            // fallback: create a single question representing the page
+            const qid = `${i}-1`;
+            qlist.push({ id: qid, text: txt || `Page ${i}`, page: i, excerpt: (txt || `Page ${i}`).slice(0, 200) });
+          }
+        } catch (err) {
+          const qid = `${i}-1`;
+          qlist.push({ id: qid, text: `Page ${i} (text extraction failed)`, page: i, excerpt: `Page ${i}` });
+        }
+      }
+
+      setPageImages(imgs);
+      setQuestions(qlist);
+      // open timer automatically
+      setRunning(true);
+    });
+  };
+
+  // Naive question splitter using regex. This is "best effort" — PDFs vary a lot.
+  function splitIntoQuestionsFromText(text) {
+    if (!text || text.trim().length < 20) return [];
+    // Normalize
+    const normalized = text.replace(/\s+/g, " ");
+
+    // Find question starts like: 1.  2)  Q1.  Q.1  Q1)
+    // We'll split on sequences that look like a leading number followed by dot or parenthesis
+    const parts = normalized.split(/(?=\b\d{1,3}[\).])/g);
+    // If that gives only one piece, try Q\d pattern
+    if (parts.length === 1) {
+      const parts2 = normalized.split(/(?=\bQ\.?\s?\d{1,3})/gi);
+      if (parts2.length > 1) return parts2;
+    }
+    // Filter short noise
+    const cleaned = parts.map((p) => p.trim()).filter((p) => p.length > 10);
+    return cleaned;
+  }
+
+  const selectAnswer = (qid, val) => {
+    setAnswers((a) => ({ ...a, [qid]: val }));
+  };
+
+  const goto = (i) => {
+    if (i < 0) i = 0;
+    if (i >= questions.length) i = questions.length - 1;
+    setCurrentIndex(i);
+  };
+
+  const finish = () => {
+    setRunning(false);
+    // show a modal - handled by UI below
+  };
+
+  return (
+    <div className="min-h-screen bg-neutral-50 p-6">
+      <div className="max-w-5xl mx-auto">
+        <header className="flex items-center justify-between mb-4">
+          <h1 className="text-2xl font-semibold">CLAT Mock → Online Test</h1>
+          <div className="flex gap-3 items-center">
+            <div className="font-mono text-lg">Time left: {fmt(timeLeft)}</div>
+            <button className="px-3 py-1 rounded bg-green-500 text-white" onClick={() => setRunning((r) => !r)}>
+              {running ? "Pause" : "Start"}
+            </button>
+            <button
+              className="px-3 py-1 rounded bg-blue-600 text-white"
+              onClick={() => {
+                fileInputRef.current?.click();
+              }}
+            >
+              Upload PDF
+            </button>
+            <input ref={fileInputRef} type="file" accept="application/pdf" className="hidden" onChange={handleFile} />
+          </div>
+        </header>
+
+        <main className="grid grid-cols-3 gap-4">
+          <aside className="col-span-1 p-3 bg-white rounded shadow-sm">
+            <h2 className="font-semibold mb-2">Questions ({questions.length})</h2>
+            <div className="h-96 overflow-auto">
+              {questions.map((q, i) => (
+                <button
+                  key={q.id}
+                  onClick={() => goto(i)}
+                  className={`block w-full text-left p-2 rounded mb-1 ${i === currentIndex ? "bg-indigo-100" : "hover:bg-gray-50"}`}
+                >
+                  <div className="flex justify-between">
+                    <div>Q{i + 1}</div>
+                    <div className="font-mono">{answers[q.id] ?? "-"}</div>
+                  </div>
+                  <div className="text-xs text-gray-600 truncate">{q.excerpt}</div>
+                </button>
+              ))}
+            </div>
+
+            <div className="mt-4">
+              <button className="px-3 py-2 rounded bg-rose-500 text-white" onClick={finish}>
+                Submit / Finish
+              </button>
+            </div>
+          </aside>
+
+          <section className="col-span-2 bg-white p-4 rounded shadow-sm">
+            {questions.length === 0 ? (
+              <div className="p-6 text-center text-gray-600">Upload a CLAT mock PDF to begin. The app will try to split text into questions automatically. If splitting fails, each page becomes one item.</div>
+            ) : (
+              <div>
+                <div className="flex items-start gap-4">
+                  <div className="w-1/2">
+                    <h3 className="font-semibold">Question {currentIndex + 1}</h3>
+                    <div className="mt-2 p-3 border rounded h-52 overflow-auto bg-gray-50">
+                      <pre className="whitespace-pre-wrap text-sm">{questions[currentIndex]?.text}</pre>
+                    </div>
+
+                    <div className="mt-3 grid grid-cols-2 gap-2">
+                      {['A','B','C','D'].map((opt) => (
+                        <button
+                          key={opt}
+                          className={`p-3 rounded border ${answers[questions[currentIndex].id]===opt ? 'bg-indigo-600 text-white' : ''}`}
+                          onClick={() => selectAnswer(questions[currentIndex].id, opt)}
+                        >
+                          {opt}
+                        </button>
+                      ))}
+                      <textarea
+                        placeholder="Or type a free-text answer here"
+                        value={answers[questions[currentIndex].id] ?? ''}
+                        onChange={(e) => selectAnswer(questions[currentIndex].id, e.target.value)}
+                        className="col-span-2 mt-2 p-2 border rounded h-20"
+                      />
+                    </div>
+
+                    <div className="flex gap-2 mt-4">
+                      <button className="px-3 py-1 rounded border" onClick={() => goto(currentIndex - 1)}>
+                        Previous
+                      </button>
+                      <button className="px-3 py-1 rounded border" onClick={() => goto(currentIndex + 1)}>
+                        Next
+                      </button>
+                      <button className="px-3 py-1 rounded border ml-auto" onClick={() => setCurrentIndex(0)}>
+                        First
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="w-1/2">
+                    <h4 className="font-semibold">Page preview</h4>
+                    <div className="mt-2 border rounded h-96 overflow-auto flex items-center justify-center bg-gray-100">
+                      {/* show the rendered page image for the question's page */}
+                      {pageImages.length > 0 && (
+                        <img src={pageImages[questions[currentIndex].page - 1].dataUrl} alt={`page-${questions[currentIndex].page}`} style={{maxWidth: '100%', height: 'auto'}} />
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-4">
+                  <h4 className="font-semibold">Quick navigation</h4>
+                  <div className="flex gap-2 mt-2 flex-wrap">
+                    {questions.slice(0,50).map((q, i) => (
+                      <button key={q.id} onClick={() => goto(i)} className={`w-10 h-10 rounded ${i===currentIndex? 'bg-indigo-600 text-white' : 'border'}`}>{i+1}</button>
+                    ))}
+                    {questions.length > 50 && <div className="text-sm text-gray-500">... {questions.length - 50} more</div>}
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
+        </main>
+
+        {/* Summary modal (simple section rendered when finished) */}
+        {!running && questions.length > 0 && (
+          <div className="fixed right-6 bottom-6 w-96 bg-white p-4 rounded shadow-lg">
+            <h3 className="font-semibold">Your answers</h3>
+            <div className="h-64 overflow-auto mt-2">
+              <ol className="list-decimal pl-6">
+                {questions.map((q, i) => (
+                  <li key={q.id} className="mb-2">
+                    Q{i + 1}: <span className="font-mono">{answers[q.id] ?? '—'}</span>
+                  </li>
+                ))}
+              </ol>
+            </div>
+            <div className="flex gap-2 mt-3">
+              <button className="px-3 py-1 rounded border" onClick={() => { setRunning(true); }}>
+                Resume
+              </button>
+              <button className="px-3 py-1 rounded bg-red-500 text-white" onClick={() => { setPdf(null); setQuestions([]); setPageImages([]); setAnswers({}); setTimeLeft(120*60); }}>
+                Reset
+              </button>
+            </div>
+          </div>
+        )}
+
+        <footer className="mt-6 text-sm text-gray-500">
+          Notes: This is a best-effort single-file demo. PDFs vary a lot — the built-in text splitting is naive. For best results:
+          <ul className="list-disc pl-5 mt-1">
+            <li>Use reasonably clean, OCR'd PDFs (text layer present).</li>
+            <li>If parsing fails, each page becomes a single "question"; you can split manually by copying text into separate items.</li>
+            <li>You can expand the parser to look for option patterns like (A), (B) or A. B. to pre-fill choices if your PDFs contain them.
+          </ul>
+        </footer>
+      </div>
+    </div>
+  );
+}
